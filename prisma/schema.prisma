@@ -1,0 +1,325 @@
+// Multi-tenant mini-ISP billing system.
+// Each Tenant is an ISP operator. Data is isolated per tenant (except the
+// platform SUPERADMIN which owns no tenant and can manage all of them).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  SUPERADMIN // platform owner, no tenant
+  OPERATOR   // ISP operator (tenant admin)
+  CUSTOMER   // end subscriber, self-service login
+}
+
+enum TenantStatus {
+  TRIAL
+  ACTIVE
+  SUSPENDED
+  CANCELLED
+}
+
+enum PlanType {
+  POSTPAID_MONTHLY
+  PREPAID
+  FREE
+}
+
+enum ConnectionType {
+  PPPOE
+  IPOE
+}
+
+enum CustomerStatus {
+  ACTIVE
+  GRACE
+  SUSPENDED
+  DISABLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  EXPIRED
+}
+
+enum InvoiceStatus {
+  UNPAID
+  PAID
+  VOID
+}
+
+enum BillingDayType {
+  DAY_15
+  DAY_30
+  SPECIFIC
+}
+
+// ---------------------------------------------------------------------------
+// Platform / tenancy
+// ---------------------------------------------------------------------------
+
+// Subscription tier for ISP operators (Tier1..Tier5).
+model Tier {
+  id                   String   @id @default(cuid())
+  name                 String   @unique // "Tier1".."Tier5"
+  label                String // display name e.g. "Tier 1 - Starter"
+  pricePhp             Int // monthly price in PHP
+  subscriberLimit      Int // max customers this tenant may create
+  trialDays            Int      @default(0)
+  allowsPaymongoWebhook Boolean @default(false) // Tier1 = false
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  tenants Tenant[]
+}
+
+model Tenant {
+  id                    String       @id @default(cuid())
+  name                  String
+  slug                  String       @unique
+  status                TenantStatus @default(TRIAL)
+  tierId                String
+  tier                  Tier         @relation(fields: [tierId], references: [id])
+  trialEndsAt           DateTime?
+  // Per-tenant PayMongo config (encrypted at rest). Allowed from Tier2 up.
+  paymongoSecretKeyEnc  String?
+  paymongoWebhookSecretEnc String?
+  createdAt             DateTime     @default(now())
+  updatedAt             DateTime     @updatedAt
+
+  users     User[]
+  plans     Plan[]
+  customers Customer[]
+  routers   Router[]
+  areas     Area[]
+  payments  Payment[]
+  invoices  Invoice[]
+  onuDevices OnuDevice[]
+  billingLogs BillingLog[]
+
+  @@index([tierId])
+}
+
+model User {
+  id           String    @id @default(cuid())
+  email        String
+  passwordHash String
+  role         UserRole
+  fullName     String?
+  tenantId     String? // null for SUPERADMIN
+  tenant       Tenant?   @relation(fields: [tenantId], references: [id])
+  // For CUSTOMER logins: link to the subscriber record.
+  customerId   String?   @unique
+  customer     Customer? @relation(fields: [customerId], references: [id])
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  // Email is unique per tenant scope; superadmins are globally unique.
+  @@unique([tenantId, email])
+  @@index([tenantId])
+}
+
+// ---------------------------------------------------------------------------
+// ISP domain
+// ---------------------------------------------------------------------------
+
+model Router {
+  id          String   @id @default(cuid())
+  tenantId    String
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name        String
+  host        String // WireGuard tunnel IP or hostname of the RouterOS device
+  apiPort     Int      @default(443)
+  useTls      Boolean  @default(true)
+  username    String
+  passwordEnc String
+  // Profile name used to disable/limit unpaid subscribers on this router.
+  unpaidProfile String @default("UNPAID")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  customers Customer[]
+
+  @@index([tenantId])
+}
+
+model Area {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  customers Customer[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+}
+
+model Plan {
+  id             String   @id @default(cuid())
+  tenantId       String
+  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  name           String // e.g. "Fiber 50"
+  type           PlanType @default(POSTPAID_MONTHLY)
+  pricePhp       Int
+  // Optional speed limits, informational (e.g. "50M/50M").
+  uploadLimit    String?
+  downloadLimit  String?
+  // Optional data cap, blank = unlimited.
+  dataCap        String?
+  // MikroTik PPP profile restored to a customer when they pay.
+  mikrotikProfile String?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  customers Customer[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+}
+
+model Customer {
+  id             String         @id @default(cuid())
+  tenantId       String
+  tenant         Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  fullName       String
+  // PPPoE username (the RouterOS PPP secret name).
+  pppoeUsername  String
+  connectionType ConnectionType @default(PPPOE)
+  planId         String?
+  plan           Plan?          @relation(fields: [planId], references: [id])
+  // Override monthly price; when null the plan price is used.
+  priceOverridePhp Int?
+  installationFeePhp Int?
+  routerId       String?
+  router         Router?        @relation(fields: [routerId], references: [id])
+  areaId         String?
+  area           Area?          @relation(fields: [areaId], references: [id])
+  status         CustomerStatus @default(ACTIVE)
+  // Billing cycle configuration.
+  billingDayType BillingDayType @default(DAY_15)
+  billingDay     Int? // used when billingDayType = SPECIFIC (1..28)
+  gracePeriodDays Int? // overrides DEFAULT_GRACE_DAYS when set
+  // Profile the customer had before enforcement, restored on payment.
+  knownProfile   String?
+  // Whether MikroTik enforcement (profile switch / disable) is currently applied.
+  isEnforced     Boolean        @default(false)
+  lastPaymentAt  DateTime?
+  nextDueAt      DateTime?
+  latitude       Float?
+  longitude      Float?
+  address        String?
+  contactNumber  String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  user       User?
+  payments   Payment[]
+  invoices   Invoice[]
+  onuDevices OnuDevice[]
+  billingLogs BillingLog[]
+
+  @@unique([tenantId, pppoeUsername])
+  @@index([tenantId])
+  @@index([tenantId, status])
+}
+
+model Payment {
+  id               String        @id @default(cuid())
+  tenantId         String
+  tenant           Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId       String
+  customer         Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  amountPhp        Int
+  status           PaymentStatus @default(PENDING)
+  // PayMongo identifiers.
+  paymongoLinkId   String?       @unique
+  paymongoPaymentId String?      @unique
+  checkoutUrl      String?
+  referenceNumber  String?
+  description      String?
+  invoiceId        String?       @unique
+  invoice          Invoice?      @relation(fields: [invoiceId], references: [id])
+  paidAt           DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+}
+
+model Invoice {
+  id                 String        @id @default(cuid())
+  tenantId           String
+  tenant             Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId         String
+  customer           Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  number             String // human-friendly invoice number, unique per tenant
+  netMonthlyFeePhp   Int           @default(0)
+  balanceFromPrevPhp Int           @default(0)
+  installationFeePhp Int           @default(0)
+  reconnectionFeePhp Int           @default(0)
+  otherFeePhp        Int           @default(0)
+  totalPhp           Int           @default(0)
+  status             InvoiceStatus @default(UNPAID)
+  dueDate            DateTime
+  periodStart        DateTime?
+  periodEnd          DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  payment Payment?
+
+  @@unique([tenantId, number])
+  @@index([tenantId])
+  @@index([tenantId, status])
+}
+
+model OnuDevice {
+  id             String   @id @default(cuid())
+  tenantId       String
+  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId     String?
+  customer       Customer? @relation(fields: [customerId], references: [id])
+  customerIdentity String // free text label for the subscriber/site
+  onuMac         String
+  gponPort       String?
+  rxSignalDbm    Float?
+  latitude       Float?
+  longitude      Float?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([tenantId])
+}
+
+model BillingLog {
+  id         String   @id @default(cuid())
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id])
+  action     String // e.g. "SUSPEND", "REACTIVATE", "PAYMENT_PAID", "ENFORCE"
+  detail     String?
+  createdAt  DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([tenantId, customerId])
+}
