@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: isp-billing-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: isp
+      POSTGRES_PASSWORD: isp
+      POSTGRES_DB: isp_billing
+    ports:
+      - "5432:5432"
+    volumes:
+      - isp_pgdata:/var/lib/postgresql/data
+
+volumes:
+  isp_pgdata:
